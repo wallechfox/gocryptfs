@@ -20,11 +20,16 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   openjdk-21-jdk-headless python3 python3-venv python3-pip \
   git curl ca-certificates file zip unzip xz-utils
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-arm64
+export PATH="$JAVA_HOME/bin:$PATH"
 java -version
 javac -version
 python3 --version
 
 echo "== Fetch DocFetcher source ($DF_COMMIT) =="
+# Ensure the JDK 21 just installed is used instead of the runner's preinstalled JDK.
+[ -x /usr/lib/jvm/java-21-openjdk-arm64/bin/javac ] || {
+  echo "ERROR: JDK 21 not found at /usr/lib/jvm/java-21-openjdk-arm64"; ls -la /usr/lib/jvm; exit 1; }
 git clone --depth 1 https://git.code.sf.net/p/docfetcher/code "$WORK/df"
 cd "$WORK/df"
 HEAD_SHA="$(git rev-parse HEAD)"
@@ -90,8 +95,8 @@ s = p.read_text(encoding='utf-8')
 repls = [
     ('if is_linux or is_macos:\n\tcompile_subproject("macos-launcher")',
      'if is_macos:\n\tcompile_subproject("macos-launcher")'),
-    ('\tsubprocess.run(["uv", "run", "python", "build.py"], cwd="doc", check=True)',
-     '\t# docs are built before this script runs'),
+    ('subprocess.run(["uv", "run", "python", "build.py"], cwd="doc", check=True)',
+     'print("Documentation already built.")'),
     ('if is_linux or is_macos:\n\t# Check for code signing config',
      'if is_macos:\n\t# Check for code signing config'),
 ]

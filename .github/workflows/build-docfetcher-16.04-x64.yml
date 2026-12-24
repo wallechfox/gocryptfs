@@ -1,0 +1,22 @@
+name: Build DocFetcher Ubuntu 16.04 x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci-docfetcher-x64]
+    paths:
+      - ".github/workflows/build-docfetcher-16.04-x64.yml"
+      - ".github/scripts/build-docfetcher-16.04-x64.sh"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash .github/scripts/build-docfetcher-16.04-x64.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docfetcher-1.1.27-linux-x64-ubuntu16.04
+          path: out/
+          if-no-files-found: error
+          compression-level: 0

@@ -111,7 +111,9 @@ p = Path('src-daemon/linux/src/inotify-syscalls.h')
 s = p.read_text(encoding='utf-8')
 old = '#else\n# error "Unsupported architecture!"\n#endif'
 new = '''#elif defined(__aarch64__)
-# include <sys/inotify.h>
+# ifndef __NR_inotify_init1
+#  define __NR_inotify_init1 26
+# endif
 # ifndef __NR_inotify_add_watch
 #  define __NR_inotify_add_watch 27
 # endif
@@ -127,7 +129,7 @@ if old not in s:
 s = s.replace(old, new)
 old2 = 'return syscall (__NR_inotify_init);'
 new2 = '''#ifdef DF_INOTIFY_INIT1
-\treturn inotify_init1 (0);
+\treturn syscall (__NR_inotify_init1, 0);
 #else
 \treturn syscall (__NR_inotify_init);
 #endif'''
@@ -143,9 +145,50 @@ python3 -m venv "$WORK/docvenv"
 "$WORK/docvenv/bin/pip" install -q "Markdown"
 ( cd doc && "$WORK/docvenv/bin/python" build.py )
 
-echo "== Cross-compile arm64 DocFetcher daemon (Ubuntu 16.04 container) =="
+echo "== Fetch JNotify 0.94 Linux native sources (for arm64 libjnotify.so) =="
+git clone --depth 1 https://github.com/redbooth/jnotify.git "$WORK/jnotify"
+ls -la "$WORK/jnotify/linux"
+python3 - "$WORK/jnotify/linux/inotify-syscalls.h" <<'PYEOF'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text(encoding='utf-8')
+old = '#else\n# error "Unsupported architecture!"\n#endif'
+new = '''#elif defined(__aarch64__)
+# ifndef __NR_inotify_init1
+#  define __NR_inotify_init1 26
+# endif
+# ifndef __NR_inotify_add_watch
+#  define __NR_inotify_add_watch 27
+# endif
+# ifndef __NR_inotify_rm_watch
+#  define __NR_inotify_rm_watch 28
+# endif
+# define DF_INOTIFY_INIT1 1
+#else
+# error "Unsupported architecture!"
+#endif'''
+if old not in s:
+    raise SystemExit('jnotify inotify-syscalls.h: arch block not found')
+s = s.replace(old, new)
+old2 = 'return syscall (__NR_inotify_init);'
+new2 = '''#ifdef DF_INOTIFY_INIT1
+\treturn syscall (__NR_inotify_init1, 0);
+#else
+\treturn syscall (__NR_inotify_init);
+#endif'''
+if old2 not in s:
+    raise SystemExit('jnotify inotify-syscalls.h: inotify_init body not found')
+s = s.replace(old2, new2)
+p.write_text(s, encoding='utf-8', newline='\n')
+print('patched jnotify inotify-syscalls.h')
+PYEOF
+
+echo "== Cross-compile arm64 DocFetcher daemon + libjnotify.so (Ubuntu 16.04 container) =="
 mkdir -p "$WORK/daemon"
-if docker run --rm -v "$ROOT":/w \
+[ -f "$JAVA_HOME/include/jni.h" ] || sudo apt-get install -y --no-install-recommends openjdk-21-jdk
+if docker run --rm \
+     -v "$ROOT":/w -v "$JAVA_HOME/include":/jdk/include:ro \
      -w /w/.df-work/df/src-daemon/linux/src ubuntu:16.04 bash -c '
   set -e
   sed -i \
@@ -153,14 +196,20 @@ if docker run --rm -v "$ROOT":/w \
     -e "s#http://security.ubuntu.com/ubuntu/#http://ports.ubuntu.com/ubuntu-ports/#g" \
     /etc/apt/sources.list
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends g++ libc6-dev file ca-certificates >/dev/null
+  apt-get install -y -qq --no-install-recommends build-essential file ca-certificates >/dev/null
   g++ -O2 -std=gnu++11 -o /w/.df-work/daemon/docfetcher-daemon-linux-arm64 *.cpp -lpthread
   file /w/.df-work/daemon/docfetcher-daemon-linux-arm64
+  gcc -shared -fPIC -O2 -I/jdk/include -I/jdk/include/linux \
+    -I/w/.df-work/jnotify/linux \
+    -o /w/.df-work/daemon/libjnotify.so \
+    /w/.df-work/jnotify/linux/net_contentobjects_jnotify_linux_JNotify_linux.c
+  file /w/.df-work/daemon/libjnotify.so
 '; then
   cp "$WORK/daemon/docfetcher-daemon-linux-arm64" dist/daemon/docfetcher-daemon-linux
+  cp "$WORK/daemon/libjnotify.so" lib/jnotify/libjnotify.so
 else
-  echo "WARN: arm64 daemon build failed; removing x86 daemon binary"
-  rm -f dist/daemon/docfetcher-daemon-linux
+  echo "WARN: arm64 daemon/JNotify native build failed; omitting them"
+  rm -f dist/daemon/docfetcher-daemon-linux lib/jnotify/libjnotify.so
 fi
 
 echo "== Configure build-jre.txt =="
@@ -246,6 +295,10 @@ if [ "$SMOKE_RC" -ne 0 ]; then
   echo "ERROR: Ubuntu 16.04 smoke test failed"
   exit 1
 fi
+if grep -q "UnsatisfiedLinkError\|Exception in thread" "$OUT/SMOKE-TEST.txt"; then
+  echo "ERROR: runtime exception/UnsatisfiedLinkError found in smoke test log"
+  exit 1
+fi
 
 cat > "$OUT/BUILD-INFO.txt" <<EOF
 DocFetcher ${DF_VER} - Ubuntu 16.04 arm64 (aarch64)
@@ -253,11 +306,14 @@ Source commit: ${DF_COMMIT}
 Built (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Runner: $(uname -a)
 JDK: $(javac -version 2>&1)
-JRE bundled: Zulu 21.0.13.1 (jre21.0.13.1-ca, linux aarch64, glibc >= 2.17)
+JRE bundled: Zulu 21.0.13.1 (jre21.0.13.1-ca, linux aarch64, glibc >= 2.17, link-time max GLIBC_2.17)
 SWT: org.eclipse.swt.gtk.linux.aarch64 3.126.0 (sha256 ${SWT_SHA256})
-Patches:
+Patches / arm64 natives:
  - HotkeyHandler: no-op hotkey listener on aarch64 (JXGrabKey has no arm64 native lib)
- - Removed x86-only libjnotify.so / libJXGrabKey*.so (JNotify watch degrades gracefully)
- - docfetcher-daemon-linux rebuilt as arm64 in Ubuntu 16.04 container
+ - libjnotify.so (0.94, JNotify Linux native) rebuilt for aarch64 in Ubuntu 16.04 container
+ - docfetcher-daemon-linux rebuilt for aarch64 in Ubuntu 16.04 container
+ - x86 SWT jar removed; arm64 SWT jar installed as swt-4.34-gtk-linux-aarch64.jar
+Smoke test: Portable bundle launched under Xvfb in ubuntu:16.04 arm64 container (GTK 3.18.9);
+ stayed alive 30 s, no UnsatisfiedLinkError / uncaught exception.
 EOF
 ls -lh "$OUT"

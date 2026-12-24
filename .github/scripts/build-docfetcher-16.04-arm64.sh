@@ -184,6 +184,84 @@ p.write_text(s, encoding='utf-8', newline='\n')
 print('patched jnotify inotify-syscalls.h')
 PYEOF
 
+echo "== Adapt JNotify native C source to JNotify 0.94 Java API =="
+python3 - "$WORK/jnotify/linux/net_contentobjects_jnotify_linux_JNotify_linux.c" <<'PYEOF'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text(encoding='utf-8')
+old = '''JNIEXPORT jint JNICALL Java_net_contentobjects_jnotify_linux_JNotify_1linux_nativeAddWatch
+  (JNIEnv *env, jclass clazz, jbyteArray path, jint mask)
+{
+    (void)clazz;
+    int wd = -1;
+
+    // copy byte array contents into NUL-terminated string
+    jsize len = (*env)->GetArrayLength(env, path);
+
+    char *cpath = (char*)malloc((len + 1) * sizeof(char));
+    if (cpath == NULL) return -1;
+
+    jbyte *str = (*env)->GetPrimitiveArrayCritical(env, path, NULL);
+    if (str == NULL) goto end;
+
+    memcpy(cpath, str, len);
+    cpath[len] = 0;
+
+    (*env)->ReleasePrimitiveArrayCritical(env, path, str, JNI_ABORT);
+
+    // todo : ERROR HANDLING!
+    wd = add_watch(cpath, mask);
+
+end:
+    free(cpath);
+    return wd;
+}'''
+new = '''JNIEXPORT jint JNICALL Java_net_contentobjects_jnotify_linux_JNotify_1linux_nativeAddWatch
+  (JNIEnv *env, jclass clazz, jstring path, jint mask)
+{
+    (void)clazz;
+    const char *cpath = (*env)->GetStringUTFChars(env, path, NULL);
+    if (cpath == NULL) return -1;
+    int wd = add_watch((char*)cpath, mask);
+    (*env)->ReleaseStringUTFChars(env, path, cpath);
+    return wd;
+}'''
+if old not in s:
+    raise SystemExit('JNotify nativeAddWatch block not found')
+s = s.replace(old, new)
+old = '(*env)->GetStaticMethodID(env, clazz, "callbackProcessEvent", "([BIII)V");'
+new = '(*env)->GetStaticMethodID(env, clazz, "callbackProcessEvent", "(Ljava/lang/String;III)V");'
+if old not in s:
+    raise SystemExit('JNotify callbackProcessEvent signature not found')
+s = s.replace(old, new)
+old = '''void dispatch(JNIEnv *env, jclass clazz, jmethodID mid, struct inotify_event *event)
+{
+    size_t len = event->len > 0 ? strlen(event->name) : 0;
+    jbyteArray name = (*env)->NewByteArray(env, len);
+    if (len > 0) {
+        (*env)->SetByteArrayRegion(env, name, 0, len, (jbyte*)event->name);
+    }
+
+    (*env)->CallStaticVoidMethod(env, clazz, mid, name, event->wd, event->mask, event->cookie);
+    //callbackProcessEvent(String name, int wd, int mask, int cookie)
+    // we need to delete this or Java will hold it until the thread exits
+    (*env)->DeleteLocalRef(env, name);
+}'''
+new = '''void dispatch(JNIEnv *env, jclass clazz, jmethodID mid, struct inotify_event *event)
+{
+    const char *cname = event->len > 0 ? event->name : "";
+    jstring name = (*env)->NewStringUTF(env, cname);
+    (*env)->CallStaticVoidMethod(env, clazz, mid, name, event->wd, event->mask, event->cookie);
+    (*env)->DeleteLocalRef(env, name);
+}'''
+if old not in s:
+    raise SystemExit('JNotify dispatch block not found')
+s = s.replace(old, new)
+p.write_text(s, encoding='utf-8', newline='\n')
+print('adapted jnotify 0.94 native C API')
+PYEOF
+
 echo "== Cross-compile arm64 DocFetcher daemon + libjnotify.so (Ubuntu 16.04 container) =="
 mkdir -p "$WORK/daemon"
 [ -f "$JAVA_HOME/include/jni.h" ] || sudo apt-get install -y --no-install-recommends openjdk-21-jdk
@@ -273,6 +351,8 @@ docker run --rm \
     cp -a /app /tmp/app
     chmod -R a+rX /tmp/app
     mkdir -p /tmp/dfhome
+    ls -la /tmp/app
+    ls -la /tmp/app/indexes || true
     cd /tmp/app
     chmod +x DocFetcher.sh jre/bin/java docfetcher-daemon-linux 2>/dev/null || true
     HOME=/tmp/dfhome timeout 30s xvfb-run -a ./DocFetcher.sh > /tmp/df.log 2>&1

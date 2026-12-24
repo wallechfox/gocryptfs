@@ -77,7 +77,7 @@ new = (
 if old not in s:
     raise SystemExit('HotkeyHandler.java: target snippet not found')
 s = s.replace(old, new)
-if 'HotkeyListenerNoopImpl' not in s:
+if 'final class HotkeyListenerNoopImpl' not in s:
     s += '''
 
 final class HotkeyListenerNoopImpl implements HotkeyListenerImpl {
@@ -106,6 +106,36 @@ for old, new in repls:
     s = s.replace(old, new)
 p.write_text(s, encoding='utf-8', newline='\n')
 print('patched build.py')
+
+p = Path('src-daemon/linux/src/inotify-syscalls.h')
+s = p.read_text(encoding='utf-8')
+old = '#else\n# error "Unsupported architecture!"\n#endif'
+new = '''#elif defined(__aarch64__)
+# include <sys/inotify.h>
+# ifndef __NR_inotify_add_watch
+#  define __NR_inotify_add_watch 27
+# endif
+# ifndef __NR_inotify_rm_watch
+#  define __NR_inotify_rm_watch 28
+# endif
+# define DF_INOTIFY_INIT1 1
+#else
+# error "Unsupported architecture!"
+#endif'''
+if old not in s:
+    raise SystemExit('inotify-syscalls.h: arch block not found')
+s = s.replace(old, new)
+old2 = 'return syscall (__NR_inotify_init);'
+new2 = '''#ifdef DF_INOTIFY_INIT1
+\treturn inotify_init1 (0);
+#else
+\treturn syscall (__NR_inotify_init);
+#endif'''
+if old2 not in s:
+    raise SystemExit('inotify-syscalls.h: inotify_init body not found')
+s = s.replace(old2, new2)
+p.write_text(s, encoding='utf-8', newline='\n')
+print('patched inotify-syscalls.h')
 PYEOF
 
 echo "== Build help documentation =="
@@ -142,6 +172,11 @@ cat build-jre.txt
 
 echo "== Run build.py =="
 python3 build.py
+
+if [ ! -f build/classes/net/sourceforge/docfetcher/gui/Application.class ]; then
+  echo "ERROR: javac compilation failed (Application.class missing)"
+  exit 1
+fi
 
 echo "== Verify outputs =="
 ls -lh build/

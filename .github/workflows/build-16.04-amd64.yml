@@ -1,0 +1,107 @@
+name: Build Ubuntu 16.04 amd64 (static)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (commit/tag/branch) to build"
+        required: false
+        default: "756cd453d7afe69fd2a00a7592fd2d9869a6f756" # v2.7.0
+  push:
+    branches: [ci-16.04-arm64]
+    paths:
+      - ".github/workflows/build-16.04-amd64.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '756cd453d7afe69fd2a00a7592fd2d9869a6f756' }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Prepare branch + version tag
+        run: |
+          git checkout -B master
+          if ! git rev-parse -q --verify refs/tags/v2.7.0 >/dev/null; then
+            git tag v2.7.0 756cd453d7afe69fd2a00a7592fd2d9869a6f756 2>/dev/null || true
+          fi
+          echo "describe: $(git describe --tags --always --dirty)"
+          go version
+
+      - name: Install pandoc (man pages)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pandoc
+
+      - name: Build static amd64 binaries
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          ./build-without-openssl.bash
+          ./Documentation/MANPAGE-render.bash
+          file gocryptfs gocryptfs-xray/gocryptfs-xray
+          ./gocryptfs -version
+          ./gocryptfs-xray/gocryptfs-xray --help >/dev/null || true
+
+      - name: Package
+        id: pkg
+        run: |
+          set -euo pipefail
+          VER_TAG=$(git describe --tags --always)
+          VER=${VER_TAG#v}
+          echo "ver=$VER_TAG" >> "$GITHUB_OUTPUT"
+          DIST="dist/gocryptfs-${VER}-linux-amd64-16.04"
+          rm -rf dist stage
+          mkdir -p "$DIST/extras" stage
+          cp gocryptfs gocryptfs-xray/gocryptfs-xray "$DIST/"
+          cp Documentation/gocryptfs.1 Documentation/gocryptfs-xray.1 Documentation/statfs.1 "$DIST/"
+          cp LICENSE "$DIST/LICENSE"
+          cp contrib/statfs/statfs contrib/findholes/findholes contrib/atomicrename/atomicrename "$DIST/extras/"
+          # official-style tarball: flat layout, 4 files, no libc dependency at all
+          cp gocryptfs gocryptfs-xray/gocryptfs-xray Documentation/gocryptfs.1 Documentation/gocryptfs-xray.1 stage/
+          tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+            -C stage -cf - gocryptfs gocryptfs-xray gocryptfs.1 gocryptfs-xray.1 \
+            | gzip -9 -n > "$DIST/gocryptfs_${VER_TAG}_linux-static_amd64.tar.gz"
+          {
+            echo "gocryptfs ${VER_TAG} - linux/amd64 static build (Go $(go env GOVERSION))"
+            echo "Source commit: $(git rev-parse HEAD)"
+            echo "Built (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "CGO_ENABLED=0: no glibc dependency, runs on Ubuntu 16.04 amd64 and newer"
+            echo
+            echo "== file =="
+            file gocryptfs gocryptfs-xray/gocryptfs-xray
+            echo
+            echo "== version =="
+            ./gocryptfs -version
+            echo
+            echo "== tarball =="
+            tar -tzvf "$DIST/gocryptfs_${VER_TAG}_linux-static_amd64.tar.gz"
+            echo
+            echo "== sha256 =="
+            ( cd "$DIST" && sha256sum gocryptfs gocryptfs-xray gocryptfs.1 gocryptfs-xray.1 statfs.1 LICENSE extras/* gocryptfs_*_linux-static_amd64.tar.gz )
+          } > "$DIST/BUILD-INFO.txt" 2>&1
+          cat "$DIST/BUILD-INFO.txt"
+          ls -lhR dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: gocryptfs-${{ steps.pkg.outputs.ver }}-linux-static-amd64-ubuntu16.04
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0

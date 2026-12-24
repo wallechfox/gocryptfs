@@ -20,13 +20,13 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '756cd453d7afe69fd2a00a7592fd2d9869a6f756' }}
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
@@ -54,9 +54,9 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           ./build-without-openssl.bash
           ./Documentation/MANPAGE-render.bash
-          file gocryptfs gocryptfs-xray
+          file gocryptfs gocryptfs-xray/gocryptfs-xray
           ./gocryptfs -version
-          ./gocryptfs-xray --help >/dev/null || true
+          ./gocryptfs-xray/gocryptfs-xray --help >/dev/null || true
 
       - name: Package
         id: pkg
@@ -68,12 +68,12 @@ jobs:
           DIST="dist/gocryptfs-${VER}-linux-arm64-16.04"
           rm -rf dist stage
           mkdir -p "$DIST/extras" stage
-          cp gocryptfs gocryptfs-xray "$DIST/"
+          cp gocryptfs gocryptfs-xray/gocryptfs-xray "$DIST/"
           cp Documentation/gocryptfs.1 Documentation/gocryptfs-xray.1 Documentation/statfs.1 "$DIST/"
           cp LICENSE "$DIST/LICENSE"
           cp contrib/statfs/statfs contrib/findholes/findholes contrib/atomicrename/atomicrename "$DIST/extras/"
           # official-style tarball: flat layout, 4 files, no libc dependency at all
-          cp gocryptfs gocryptfs-xray Documentation/gocryptfs.1 Documentation/gocryptfs-xray.1 stage/
+          cp gocryptfs gocryptfs-xray/gocryptfs-xray Documentation/gocryptfs.1 Documentation/gocryptfs-xray.1 stage/
           tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
             -C stage -cf - gocryptfs gocryptfs-xray gocryptfs.1 gocryptfs-xray.1 \
             | gzip -9 -n > "$DIST/gocryptfs_${VER_TAG}_linux-static_arm64.tar.gz"
@@ -84,7 +84,7 @@ jobs:
             echo "CGO_ENABLED=0: no glibc dependency, runs on Ubuntu 16.04 arm64 and newer"
             echo
             echo "== file =="
-            file gocryptfs gocryptfs-xray
+            file gocryptfs gocryptfs-xray/gocryptfs-xray
             echo
             echo "== version =="
             ./gocryptfs -version
@@ -99,7 +99,7 @@ jobs:
           ls -lhR dist
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gocryptfs-${{ steps.pkg.outputs.ver }}-linux-static-arm64-ubuntu16.04
           path: dist/

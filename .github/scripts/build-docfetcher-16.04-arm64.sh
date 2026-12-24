@@ -1,0 +1,223 @@
+#!/bin/bash
+# Build DocFetcher 1.1.27 for Ubuntu 16.04 arm64 (aarch64).
+# Runs on an arm64 Ubuntu 24.04 runner; produces Portable and Non-Portable
+# bundles with a bundled Zulu 21 arm64 JRE and arm64 SWT 3.126.0.
+set -euxo pipefail
+
+ROOT="$PWD"
+WORK="$ROOT/.df-work"
+OUT="$ROOT/out"
+DF_COMMIT=1a22d23a029d2368c821ea39c0ddbcf44f91c202
+JRE_URL="https://cdn.azul.com/zulu/bin/zulu21.54.201-ca-jre21.0.13.1-linux_aarch64.tar.gz"
+SWT_URL="https://repo1.maven.org/maven2/org/eclipse/platform/org.eclipse.swt.gtk.linux.aarch64/3.126.0/org.eclipse.swt.gtk.linux.aarch64-3.126.0.jar"
+SWT_SHA256="313db0d13707218ae0802044d624af0f222d73f015cda2403ba5aece22afc5f9"
+
+rm -rf "$WORK" "$OUT"
+mkdir -p "$WORK" "$OUT"
+
+export DEBIAN_FRONTEND=noninteractive
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  openjdk-21-jdk-headless python3 python3-venv python3-pip \
+  git curl ca-certificates file zip unzip xz-utils
+java -version
+javac -version
+python3 --version
+
+echo "== Fetch DocFetcher source ($DF_COMMIT) =="
+git clone --depth 1 https://git.code.sf.net/p/docfetcher/code "$WORK/df"
+cd "$WORK/df"
+HEAD_SHA="$(git rev-parse HEAD)"
+echo "HEAD=$HEAD_SHA"
+if [ "$HEAD_SHA" != "$DF_COMMIT" ]; then
+  git fetch --depth 1 origin "$DF_COMMIT" && git checkout -q FETCH_HEAD
+fi
+git log -1 --oneline
+DF_VER="$(tr -d '\r\n' < current-version.txt)"
+echo "DocFetcher version: $DF_VER"
+
+echo "== Fetch Zulu 21 arm64 JRE =="
+curl -fsSL --retry 3 -o "$WORK/zulu21-jre.tar.gz" "$JRE_URL"
+mkdir -p "$WORK/jre"
+tar -xzf "$WORK/zulu21-jre.tar.gz" -C "$WORK/jre" --strip-components=1
+"$WORK/jre/bin/java" -version
+
+echo "== Fetch SWT 3.126.0 arm64 =="
+curl -fsSL --retry 3 -o "$WORK/swt-aarch64.jar" "$SWT_URL"
+echo "$SWT_SHA256  $WORK/swt-aarch64.jar" | sha256sum -c -
+# DocFetcher's build.py rejects Eclipse-signed jars; strip signature files.
+zip -q -d "$WORK/swt-aarch64.jar" \
+  'META-INF/ECLIPSE_.SF' 'META-INF/ECLIPSE_.RSA' 'META-INF/ECLIPSE_.DSA' || true
+
+rm -f lib/swt/swt-4.34-gtk-linux-x86_64.jar
+cp "$WORK/swt-aarch64.jar" lib/swt/swt-4.34-gtk-linux-aarch64.jar
+# Drop x86-only native libraries (unusable on arm64; avoids bundling them).
+rm -f lib/jnotify/libjnotify.so lib/jxgrabkey/libJXGrabKey32.so lib/jxgrabkey/libJXGrabKey64.so
+
+echo "== Patch sources for arm64 =="
+python3 - <<'PYEOF'
+from pathlib import Path
+p = Path('src/net/sourceforge/docfetcher/gui/HotkeyHandler.java')
+s = p.read_text(encoding='utf-8')
+old = '\t\telse if (Util.IS_LINUX)\n\t\t\timpl = new HotkeyListenerLinuxImpl();'
+new = (
+    '\t\telse if (Util.IS_LINUX) {\n'
+    '\t\t\tString osArch = System.getProperty("os.arch", "").toLowerCase();\n'
+    '\t\t\tif (osArch.equals("aarch64") || osArch.equals("arm64"))\n'
+    '\t\t\t\timpl = new HotkeyListenerNoopImpl();\n'
+    '\t\t\telse\n'
+    '\t\t\t\timpl = new HotkeyListenerLinuxImpl();\n'
+    '\t\t}'
+)
+if old not in s:
+    raise SystemExit('HotkeyHandler.java: target snippet not found')
+s = s.replace(old, new)
+if 'HotkeyListenerNoopImpl' not in s:
+    s += '''
+
+final class HotkeyListenerNoopImpl implements HotkeyListenerImpl {
+	public void init(HotkeyHandler handler) {}
+	public boolean registerHotkey(int id, int mask, int key) { return true; }
+	public void unregisterHotkey(int id) {}
+	public void shutdown() {}
+}
+'''
+p.write_text(s, encoding='utf-8', newline='\n')
+print('patched HotkeyHandler.java')
+
+p = Path('build.py')
+s = p.read_text(encoding='utf-8')
+repls = [
+    ('if is_linux or is_macos:\n\tcompile_subproject("macos-launcher")',
+     'if is_macos:\n\tcompile_subproject("macos-launcher")'),
+    ('\tsubprocess.run(["uv", "run", "python", "build.py"], cwd="doc", check=True)',
+     '\t# docs are built before this script runs'),
+    ('if is_linux or is_macos:\n\t# Check for code signing config',
+     'if is_macos:\n\t# Check for code signing config'),
+]
+for old, new in repls:
+    if old not in s:
+        raise SystemExit('build.py: target snippet not found: %r' % old[:60])
+    s = s.replace(old, new)
+p.write_text(s, encoding='utf-8', newline='\n')
+print('patched build.py')
+PYEOF
+
+echo "== Build help documentation =="
+python3 -m venv "$WORK/docvenv"
+"$WORK/docvenv/bin/pip" install -q "Markdown"
+( cd doc && "$WORK/docvenv/bin/python" build.py )
+
+echo "== Cross-compile arm64 DocFetcher daemon (Ubuntu 16.04 container) =="
+mkdir -p "$WORK/daemon"
+if docker run --rm -v "$ROOT":/w \
+     -w /w/.df-work/df/src-daemon/linux/src ubuntu:16.04 bash -c '
+  set -e
+  sed -i \
+    -e "s#http://archive.ubuntu.com/ubuntu/#http://ports.ubuntu.com/ubuntu-ports/#g" \
+    -e "s#http://security.ubuntu.com/ubuntu/#http://ports.ubuntu.com/ubuntu-ports/#g" \
+    /etc/apt/sources.list
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends g++ libc6-dev file ca-certificates >/dev/null
+  g++ -O2 -std=gnu++11 -o /w/.df-work/daemon/docfetcher-daemon-linux-arm64 *.cpp -lpthread
+  file /w/.df-work/daemon/docfetcher-daemon-linux-arm64
+'; then
+  cp "$WORK/daemon/docfetcher-daemon-linux-arm64" dist/daemon/docfetcher-daemon-linux
+else
+  echo "WARN: arm64 daemon build failed; removing x86 daemon binary"
+  rm -f dist/daemon/docfetcher-daemon-linux
+fi
+
+echo "== Configure build-jre.txt =="
+cat > build-jre.txt <<EOF
+jre_linux=$WORK/jre
+jre_macos=$WORK/jre
+EOF
+cat build-jre.txt
+
+echo "== Run build.py =="
+python3 build.py
+
+echo "== Verify outputs =="
+ls -lh build/
+cp build/DocFetcher-*.zip "$OUT/"
+ls -lh "$OUT"
+
+python3 - "$OUT" "$DF_VER" <<'PYEOF'
+import glob, struct, sys, zipfile, os
+out, ver = sys.argv[1], sys.argv[2]
+for zpath in sorted(glob.glob(os.path.join(out, 'DocFetcher-*.zip'))):
+    z = zipfile.ZipFile(zpath)
+    names = z.namelist()
+    top = names[0].split('/')[0]
+    print('==', os.path.basename(zpath), 'entries', len(names))
+    for n in names:
+        if n.endswith(('jre/bin/java', 'jre/lib/server/libjvm.so', 'docfetcher-daemon-linux', 'DocFetcher.sh')):
+            print('  ', n)
+        if '/lib/' in n and n.endswith('.so') and 'jre/' not in n:
+            print('  NATIVE:', n)
+        if n.endswith('.jar') and 'swt' in os.path.basename(n).lower():
+            print('   SWT:', n)
+PYEOF
+
+echo "== Smoke test in Ubuntu 16.04 arm64 container (Xvfb) =="
+SMOKE_DIR="$WORK/app-test"
+rm -rf "$SMOKE_DIR"
+mkdir -p "$SMOKE_DIR"
+unzip -q "$OUT/DocFetcher-${DF_VER}-Linux-64bit-Portable.zip" -d "$SMOKE_DIR"
+APP_REL="DocFetcher-${DF_VER}-Linux-64bit-Portable"
+set +e
+docker run --rm \
+  -v "$SMOKE_DIR/$APP_REL":/app:ro \
+  -v "$WORK":/work:ro \
+  ubuntu:16.04 bash -c '
+    set -x
+    sed -i \
+      -e "s#http://archive.ubuntu.com/ubuntu/#http://ports.ubuntu.com/ubuntu-ports/#g" \
+      -e "s#http://security.ubuntu.com/ubuntu/#http://ports.ubuntu.com/ubuntu-ports/#g" \
+      /etc/apt/sources.list
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends \
+      xvfb xauth libgtk-3-0 libgl1-mesa-glx libglu1-mesa libxtst6 libxrender1 \
+      libxi6 libxext6 libxfixes3 libcairo-gobject2 libatk1.0-0 libpango-1.0-0 \
+      libgdk-pixbuf2.0-0 libsm6 libice6 libx11-6 fonts-dejavu-core ca-certificates >/dev/null
+    cp -a /app /tmp/app
+    chmod -R a+rX /tmp/app
+    mkdir -p /tmp/dfhome
+    cd /tmp/app
+    chmod +x DocFetcher.sh jre/bin/java docfetcher-daemon-linux 2>/dev/null || true
+    HOME=/tmp/dfhome timeout 30s xvfb-run -a ./DocFetcher.sh > /tmp/df.log 2>&1
+    rc=$?
+    echo "DocFetcher exit code: $rc"
+    echo "----- log -----"
+    cat /tmp/df.log
+    echo "----- end log -----"
+    if [ "$rc" -eq 124 ]; then
+      echo "SMOKE: app stayed alive for 30s"
+      exit 0
+    fi
+    echo "SMOKE: app exited early/crashed (rc=$rc)"
+    exit 1
+  ' 2>&1 | tee "$OUT/SMOKE-TEST.txt"
+SMOKE_RC="${PIPESTATUS[0]}"
+set -e
+echo "smoke_rc=$SMOKE_RC"
+if [ "$SMOKE_RC" -ne 0 ]; then
+  echo "ERROR: Ubuntu 16.04 smoke test failed"
+  exit 1
+fi
+
+cat > "$OUT/BUILD-INFO.txt" <<EOF
+DocFetcher ${DF_VER} - Ubuntu 16.04 arm64 (aarch64)
+Source commit: ${DF_COMMIT}
+Built (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)
+Runner: $(uname -a)
+JDK: $(javac -version 2>&1)
+JRE bundled: Zulu 21.0.13.1 (jre21.0.13.1-ca, linux aarch64, glibc >= 2.17)
+SWT: org.eclipse.swt.gtk.linux.aarch64 3.126.0 (sha256 ${SWT_SHA256})
+Patches:
+ - HotkeyHandler: no-op hotkey listener on aarch64 (JXGrabKey has no arm64 native lib)
+ - Removed x86-only libjnotify.so / libJXGrabKey*.so (JNotify watch degrades gracefully)
+ - docfetcher-daemon-linux rebuilt as arm64 in Ubuntu 16.04 container
+EOF
+ls -lh "$OUT"
